@@ -1552,7 +1552,7 @@ def services_conflicting_with_kernel_replay(args, environ=None):
         # Both run thread trace across the whole device rather than per dispatch.
         if getattr(args, "att_no_intercept", None):
             conflicts.append("--att-no-intercept")
-        if getattr(args, "att_consecutive_kernels", None):
+        if int_auto(getattr(args, "att_consecutive_kernels", None) or 0):
             conflicts.append("--att-consecutive-kernels")
 
     if (
@@ -1580,13 +1580,31 @@ def validate_kernel_replay_configuration(args):
     kernel_replay_mode = getattr(args, "replay_mode", None) == "kernel"
     beta_acknowledged = getattr(args, "kernel_replay_beta_enabled", None)
 
+    if getattr(args, "att_remap", False):
+        if not getattr(args, "advanced_thread_trace", False):
+            fatal_error("--att-remap requires --att")
+        if not kernel_replay_mode:
+            fatal_error("--att-remap requires --replay-mode kernel")
+        if getattr(args, "att_replay_pass", None) is not None:
+            fatal_error("--att-replay-pass cannot be combined with --att-remap")
+        if pmc or pmc_groups:
+            fatal_error("--att-remap cannot be combined with counter collection (--pmc)")
+        if getattr(args, "selected_regions", None) or getattr(
+            args, "collection_period", None
+        ):
+            fatal_error("--att-remap cannot be combined with region or period tracing")
+
     if kernel_replay_mode:
         if not beta_acknowledged:
             fatal_error(
                 "--replay-mode kernel requires acknowledgement that kernel replay is a beta "
                 "feature via --kernel-replay-beta-enabled"
             )
-        if not pmc and not pmc_groups and not getattr(args, "advanced_thread_trace", None):
+        if (
+            not pmc
+            and not pmc_groups
+            and not getattr(args, "advanced_thread_trace", None)
+        ):
             fatal_error(
                 "--replay-mode kernel requires counter collection "
                 "(--pmc or pmc_groups), or thread trace with --att-remap"
@@ -1766,9 +1784,12 @@ def find_remapper_library(path=None):
     return "libremapper.so"
 
 
-def find_remapper_scripts():
-    """The remapper's att_merge scripts directory, or None."""
-    for prefix in (rocprofv3_prefix(), os.environ.get("ROCM_PATH")):
+def find_remapper_scripts(library=None):
+    """Prefer the merge scripts installed with an explicitly selected library."""
+    library_prefix = (
+        os.path.dirname(os.path.dirname(os.path.realpath(library))) if library else None
+    )
+    for prefix in (library_prefix, rocprofv3_prefix(), os.environ.get("ROCM_PATH")):
         if prefix:
             candidate = os.path.join(prefix, "libexec", "remapper", "att_merge")
             if os.path.isfile(os.path.join(candidate, "layout.py")):
@@ -1823,7 +1844,7 @@ def att_remap_merges(args):
     )
 
 
-def merge_att_remap(index_path):
+def merge_att_remap(index_path, library=None):
     """Merge the traces of every dispatch the tool remapped (one JSON line each in the index)."""
     import json
 
@@ -1838,7 +1859,7 @@ def merge_att_remap(index_path):
             "messages above, and check the kernel filters"
         )
         return 1
-    scripts = find_remapper_scripts()
+    scripts = find_remapper_scripts(library)
     if scripts is None:
         warning(
             "--att-remap: the remapper's merge scripts are not installed; merge with "
@@ -1853,8 +1874,16 @@ def merge_att_remap(index_path):
         cmd = [sys.executable, layout, itr["dispatch_dir"], itr["trace_dir"], "--merge"]
         print(f"--att-remap: merging {itr['dispatch_dir']}")
         sys.stdout.flush()
-        if subprocess.call(cmd) != 0:
-            warning(f"--att-remap: merging {itr['dispatch_dir']} failed")
+        try:
+            status = subprocess.call(cmd)
+        except OSError as exc:
+            status = str(exc)
+        if status != 0:
+            warning(
+                f"--att-remap: merging {itr['dispatch_dir']} failed ({status}). "
+                f"Raw per-pass traces are in {itr['trace_dir']}. "
+                f"Check {os.path.join(itr['dispatch_dir'], 'analysis')} for merge logs."
+            )
             ec = 1
         else:
             summary = os.path.join(itr["dispatch_dir"], "analysis", "summary.json")
@@ -3063,7 +3092,14 @@ def main(argv=None):
             fd, args.att_remap_index = tempfile.mkstemp(prefix="rocprofv3-att-remap-")
             os.close(fd)
             ec = run(app_args, args, pass_id=pass_idx, use_execv=False)
-            ec = merge_att_remap(args.att_remap_index) or ec
+            # Postprocessing is best effort. Preserve the application's status even
+            # when the index is incomplete or the merger cannot start.
+            try:
+                merge_att_remap(args.att_remap_index, args.att_remap_library)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                warning(
+                    f"--att-remap: cannot merge traces from {args.att_remap_index}: {exc}"
+                )
         else:
             ec = run(app_args, args, pass_id=pass_idx)
     elif use_multipass:
